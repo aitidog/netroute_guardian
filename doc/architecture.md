@@ -7,7 +7,7 @@
 1. **Feature 1 — ServiceNow-Integrated Routing Table Comparison & Analysis**:
    - Automatically synchronizes scheduled network Change Requests from ServiceNow within a configurable lookahead window.
    - Schedules and executes pre-change routing table collection **1 hour before** (`T - 1h`) the planned change start time across all associated network Configuration Items (CIs).
-   - Provides an engineer-triggered post-change action that collects post-change routing tables from the exact same devices, executes a multi-stage comparison and evidence-based network analysis pipeline, and delivers a highlighted HTML comparison report with a row-expanded CSV attachment to the executing engineer's mailbox.
+   - Provides an engineer-triggered post-change action that collects post-change routing tables from the exact same devices, executes a multi-stage comparison and evidence-based network analysis pipeline, and delivers a highlighted HTML comparison report (with collapsed-by-default pure-HTML `<details>` route-path diffs) and a row-expanded CSV attachment to the executing engineer's mailbox.
 2. **Feature 2 — Multi-Vendor Route Summarization**:
    - Accepts a device hostname or IP address (Silver Peak / Aruba EdgeConnect, Cisco Nexus, or Cisco IOS/IOS-XE Router) or an uploaded routing table.
    - Excludes the default route (`0.0.0.0/0`), identifies existing summary routes covering more-specific prefixes, and separates them from remaining unsummarizable routes.
@@ -41,7 +41,7 @@ flowchart LR
         Services --> Mailer["EmailReportSender<br/>(Jinja2 + CSV + aiosmtplib)"]
     end
 
-    Repos -->|"SQLAlchemy 2.0 AsyncEngine<br/>(psycopg async)"| PG[("PostgreSQL 16<br/>Relational + JSONB")]
+    Repos -->|"SQLAlchemy 2.0 AsyncEngine<br/>(psycopg async)"| PG[("PostgreSQL 16<br/>Relational + JSON")]
     Scheduler -->|"Async FOR UPDATE SKIP LOCKED"| Repos
     Mailer -->|"SMTP :1025"| Mailpit["Mailpit / Enterprise SMTP<br/>(Web Inbox :8025)"]
     Services -->|"Table API / Mock Store"| SNOW["ServiceNow Platform<br/>(Live or Built-in Simulator)"]
@@ -56,7 +56,7 @@ flowchart LR
 | :--- | :--- | :--- | :--- |
 | `frontend` | `node:22-alpine` -> `nginx:1.27-alpine` | `3000 -> 80` | Serves compiled React SPA and reverse-proxies `/api/` and `/health` to `backend`. |
 | `backend` | `python:3.12-slim` + `uv` | `8000` | Runs FastAPI REST API, APScheduler background jobs, and `ProcessPoolExecutor` workers. |
-| `postgres` | `postgres:16-alpine` | `5432` | Stores relational change/CI/rule metadata and JSONB route snapshots & reports. |
+| `postgres` | `postgres:16-alpine` | `5432` | Stores relational change/CI/rule metadata and `JSON` route snapshots & reports. |
 | `mailpit` | `axllent/mailpit:v1.21` | `1025`, `8025` | Captures real SMTP emails sent by `backend` and exposes a browser inbox on `:8025`. |
 
 ---
@@ -89,7 +89,7 @@ app/
 ├── adapters/                 # External integration boundaries (Swappable Live vs Mock)
 │   ├── servicenow/           # ServiceNowProvider ABC -> RealServiceNowProvider / MockServiceNowProvider
 │   ├── devices/              # DeviceCollector ABC -> EdgeConnect / CiscoNexus / CiscoRouter + real parsers
-│   └── email/                # Jinja2 HTML template, row-expanded CSV exporter & async SMTP sender
+│   └── email/                # Jinja2 HTML template (with collapsible path diffs), row-expanded CSV exporter & async SMTP sender
 ├── scheduler/jobs.py         # APScheduler periodic async sync & due-job dispatch loop
 ├── models/entities.py        # SQLAlchemy 2.0 ORM schema
 ├── schemas/dto.py            # Pydantic v2 DTOs & CIDR/email validators
@@ -210,7 +210,7 @@ flowchart LR
 - A single pass with a monotonic stack (`while stack and not net.subnet_of(stack[-1]): stack.pop()`) folds every covered prefix directly beneath its top-level covering route `stack[0]`.
 - **Practical Advantages**:
   - In CPython, avoids per-bit object node allocation overhead compared to a hand-written Binary Trie, naturally produces IP-ascending output, and supports both IPv4 and IPv6 identically.
-  - On the provided `subnetsExample_afterChange.csv` (4,411 raw rows -> 1,765 unique non-default prefixes), the pipeline completes in milliseconds and reduces the table to **175 output routes** (**27 summary routes** covering 1,590 more-specific routes + **148 remaining routes**, **90.1% reduction**).
+  - On the provided `subnetsExample_afterChange.csv` (4,411 raw rows -> 1,765 unique non-default prefixes), the pipeline completes in milliseconds and reduces the table to **175 output routes** (**27 summary routes** covering 1,590 more-specific routes + **148 remaining routes**, **90.08% reduction**).
 
 ---
 
@@ -263,7 +263,7 @@ The platform separates concurrency strategies by workload type so neither slow d
 
 ## 8. Database Schema Design (PostgreSQL)
 
-The schema uses a **hybrid Relational + JSONB** approach: strict relational foreign keys and unique constraints protect workflow state and rules, while JSONB stores bulk route snapshots (4,000–50,000 entries per capture) and rich report payloads efficiently in a single transactional write.
+The schema uses a **hybrid Relational + JSON** approach: strict relational foreign keys and unique constraints protect workflow state and rules, while portable SQLAlchemy `JSON` columns store bulk route snapshots (4,000–50,000 entries per capture) and rich report payloads in a single transactional write across both PostgreSQL 16 and async SQLite test databases (and can be switched to PostgreSQL `JSONB` if ad-hoc JSON indexing is ever required).
 
 ```mermaid
 erDiagram
@@ -282,7 +282,7 @@ erDiagram
         string ip_address UK
         string device_type
         string connection_mode
-        jsonb config_json
+        json config_json
     }
     mock_servicenow_changes {
         int id PK
@@ -290,7 +290,7 @@ erDiagram
         datetime scheduled_start
         string engineer_email
         string state
-        jsonb ci_device_ids
+        json ci_device_ids
     }
     change_requests {
         int id PK
@@ -313,7 +313,7 @@ erDiagram
         string phase
         int raw_entry_count
         int unique_prefix_count
-        jsonb routes_json
+        json routes_json
     }
     important_routes {
         int id PK
@@ -328,8 +328,8 @@ erDiagram
         int before_snapshot_id FK
         int after_snapshot_id FK
         string risk_level
-        jsonb summary_stats
-        jsonb report_payload
+        json summary_stats
+        json report_payload
         string email_status
     }
     app_settings {
@@ -344,12 +344,13 @@ erDiagram
 ## 9. Frontend Architecture (React + Vite + TypeScript)
 
 - **Stack**: React 18, Vite 6, TypeScript (strict mode), React Router v6, Tailwind CSS, Lucide icons.
+- **Shell & Navigation (`Layout.tsx`)**: Viewport-pinned collapsible left sidebar (`w-64` expanded ↔ `w-16` icon rail persisted in `localStorage`) with a permanently accessible **Open Mailpit Inbox** shortcut pinned at the bottom (`VITE_MAILPIT_URL`, routed same-origin via `/mailpit/` in production).
 - **API Integration**: Centralized typed client in [client.ts](../frontend/src/api/client.ts) talking to `/api/v1` (proxied by Vite in dev and Nginx in Docker).
 - **Views & Responsibilities**:
-  1. **Change Tracking (`/`)**: ServiceNow change KPI dashboard, countdown to `T - 1h` auto-capture, one-click sync/dispatch and pre/post-capture triggers.
-  2. **Change Detail (`/changes/:id`)**: 4-step workflow progress bar, per-device `ReportViewer` instances with prominent `IMPORTANT` row highlighting (without subjective `Severity` columns/filters), multi-criteria filtering (`Change Type`, `Matched Rule`, `VRF`, search), color-coded prefixes & entry deltas (red removed, green added, amber changed), expandable path-level color diffs (`[-]` red removed, `[+]` green added, `[=]` muted unchanged), row-expanded CSV export (`Export CSV` / `Export Filtered CSV`), pipeline stage telemetry inspection, and modal HTML email preview/resend.
-  3. **Ad-hoc Compare (`/adhoc-compare`)**: Drag-and-drop CSV/CLI comparison plus one-click sample CSV demonstration using the shared `ReportViewer`.
-  4. **Route Summary (`/route-summary`)**: Unified Feature 2 workbench supporting device lookup by IP/hostname, raw text/CLI paste, or CSV upload, expandable summary-to-subnet mapping, optional adjacent supernet suggestions, and CSV export.
+  1. **Change Tracking (`/`)**: ServiceNow change KPI dashboard, countdown to `T - 1h` auto-capture, one-click sync/dispatch, pre/post-capture triggers, and deletion of completed change requests (`DELETE /api/v1/changes/{id}`) with confirmation modal and artifact cleanup.
+  2. **Change Detail (`/changes/:id`)**: 4-step workflow progress bar, completed-change deletion action, per-device `ReportViewer` instances with prominent `IMPORTANT` row highlighting (without subjective `Severity` columns/filters), multi-criteria filtering (`Change Type`, `Matched Rule`, `VRF`, search), color-coded prefixes & entry deltas (red removed, green added, amber changed), expandable path-level color diffs (`[-]` red removed, `[+]` green added, `[=]` muted unchanged), row-expanded CSV export (`Export CSV` / `Export Filtered CSV`), pipeline stage telemetry inspection, and modal HTML email preview/resend.
+  3. **Ad-hoc Compare (`/adhoc-compare`)**: File-upload CSV/CLI comparison (`<input type="file">`), one-click sample CSV demonstration, and **Download Before / After CSV** sample download buttons (`GET /api/v1/sample-data/{phase}`) using the shared `ReportViewer`.
+  4. **Route Summary (`/route-summary`)**: Unified Feature 2 workbench supporting device lookup by IP/hostname, raw text/CLI paste, file upload, **Download After CSV** sample download, expandable summary-to-subnet mapping, optional adjacent supernet suggestions, **Inspect Pipeline Stages** stage-timing inspector, and CSV export.
   5. **Important Routes (`/important-routes`)**: Full CRUD for pre-specified critical prefixes and configurable mask threshold (`<= /20`).
   6. **ServiceNow & Devices (`/simulator`)**: Sandbox UI to create/reschedule/fast-forward simulated ServiceNow changes and inspect multi-vendor device inventory and concurrency runtime parameters.
 
@@ -358,11 +359,12 @@ erDiagram
 ## 10. Quality Assurance, Security & Production Hardening
 
 ### Verification & Test Coverage
-- **Backend (`uv run pytest`)**: 35 automated tests covering vendor parsers (EdgeConnect CSV/JSON, NX-OS CLI/NX-API, IOS-XE CLI), all 5 Feature 1 comparison stages, exact-match critical rule isolation, evidence-based covering-prefix diagnostics, Feature 2 monotonic-stack summarization (both mini-example and 4,411-row CSV), bounded `asyncio.Semaphore` failure isolation, real `ProcessPoolExecutor` multi-process batching, scheduler `T - 1h` dynamic rescheduling/cancellation, Jinja2 HTML email rendering & row-expanded CSV attachments, async Repository unit tests, AST & runtime architectural boundary enforcement (zero SQLAlchemy in routes/services, 100% async routes, and fully async `AsyncEngine` / `AsyncSession` database & repositories), completed change deletion with artifact cleanup, and end-to-end REST API integration.
-- **Frontend (`npm test`)**: 11 Vitest + React Testing Library component and interaction suites covering `Layout` (viewport-pinned collapsible icon-rail sidebar independent of main content scroll), `ReportViewer` (filtering, `IMPORTANT` highlighting, color-coded removed/added/unchanged path-entry diffs, row-expanded CSV export), `RouteSummaryPage`, `ImportantRoutesPage`, `ChangesPage` (including completed change request deletion with confirmation modal), and `SimulatorPage`, plus strict `tsc -b` typechecking.
+- **Backend (`uv run pytest`)**: 35 automated tests covering vendor parsers (EdgeConnect CSV/JSON, NX-OS CLI/NX-API, IOS-XE CLI), all 5 Feature 1 comparison stages, exact-match critical rule isolation, evidence-based covering-prefix diagnostics, Feature 2 monotonic-stack summarization (both mini-example and 4,411-row CSV), bounded `asyncio.Semaphore` failure isolation, real `ProcessPoolExecutor` multi-process batching, scheduler `T - 1h` dynamic rescheduling/cancellation, Jinja2 HTML email rendering (including collapsed-by-default `<details>` path diffs) & row-expanded CSV attachments, async Repository unit tests, AST & runtime architectural boundary enforcement (zero SQLAlchemy in routes/services, 100% async routes, and fully async `AsyncEngine` / `AsyncSession` database & repositories), completed change deletion with artifact cleanup, and end-to-end REST API integration.
+- **Frontend (`npm test`)**: 11 Vitest + React Testing Library component and interaction suites covering `Layout` (viewport-pinned collapsible icon-rail sidebar independent of main content scroll), `ReportViewer` (filtering, `IMPORTANT` highlighting, color-coded removed/added/unchanged path-entry diffs, row-expanded CSV export), `RouteSummaryPage` (including stage telemetry inspection), `ImportantRoutesPage`, `ChangesPage` (including completed change request deletion with confirmation modal), and `SimulatorPage`, plus strict `tsc -b` typechecking.
+- **CI/CD Automation (`.github/workflows/ci-cd.yml`)**: Runs backend lint (`ruff`) + `pytest` (with automatic synthetic CSV fallback) and frontend `Vitest` + `tsc`/`vite build` on every push, with a `detect-changes` gate that skips production deployment on documentation-only commits.
 
-### Production Deployment Checklist
-1. **Least-Privilege Credentials**: Use read-only API tokens/accounts for ServiceNow (`change_request`, `task_ci`, `sys_user`) and network devices (`show ip route` / read-only Orchestrator role); inject secrets via Vault/Kubernetes Secrets rather than `.env` files.
-2. **Transport Security**: Enable TLS (`verify_ssl=True`) for Orchestrator, NX-API, RESTCONF, ServiceNow, and SMTP (`SMTP_USE_TLS=true`), and terminate HTTPS in front of Nginx.
-3. **Authentication & RBAC**: Protect REST endpoints with enterprise SSO / OIDC (e.g., OAuth2 JWT middleware on FastAPI) and restrict Important Route rule edits and post-change triggers to authorized NetOps roles.
-4. **Data Privacy**: Keep sensitive customer route exports out of Git via `.gitignore` (`requirements/`, `backend/sample_data/*.csv`) and enforce snapshot retention policies in PostgreSQL.
+### Production Deployment & Hardening
+1. **Production HTTPS Stack (`docker-compose.prod.yml` & `deploy/Caddyfile`)**: Adds a Caddy reverse-proxy tier providing automatic TLS/HTTPS termination, HTTP Basic Auth protection for review/demo deployments, and same-origin `/mailpit/` inbox routing.
+2. **SSRF & Outbound Probe Guard**: Setting `DEMO_DISABLE_LIVE_DEVICES=true` blocks creation of `live`-mode devices via the API so public demo instances cannot be used for outbound network probing.
+3. **Least-Privilege Credentials & Transport Security**: Use read-only API tokens/accounts for ServiceNow (`change_request`, `task_ci`, `sys_user`) and network devices (`show ip route` / read-only Orchestrator role); enable TLS (`verify_ssl=True`, `SMTP_USE_TLS=true`) and inject secrets via Vault/Kubernetes Secrets rather than committed `.env` files.
+4. **Authentication, RBAC & Data Privacy**: Protect enterprise deployments with SSO/OIDC (OAuth2 JWT middleware on FastAPI), keep sensitive customer route exports out of Git via `.gitignore` (`requirements/`, `backend/sample_data/*.csv`, `deploy/sample_data/*.csv`), and enforce snapshot retention policies in PostgreSQL.

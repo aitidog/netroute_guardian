@@ -124,7 +124,8 @@ flowchart TD
 
 #### Stage 5: `ReportAssemblyStage` ([stages.py](../backend/app/pipelines/comparison/stages.py))
 - **Single Responsibility**: Synthesize human-readable explanations, sort entries deterministically, compute both prefix-level and entry-level counts (`removed_prefix_entries_count`, `added_prefix_entries_count`, `changed_removed_entries_count`, `changed_added_entries_count`, `net_entry_delta`), build `summary_stats` & `executive_summary`, and emit `report_payload` consumed uniformly by the React UI, Jinja2 HTML email renderer, and row-expanded CSV exporter:
-  - **Web UI & HTML Email**: Summarizes at prefix level *and* displays per-prefix entry deltas (e.g., `4 -> 0 (-4 entries)`), with multi-criteria filtering (`Change Type`, `Matched Rule`, `VRF`, search), prominent `IMPORTANT` row highlighting, and semantic color-coding throughout (removed in **red**, added in **green**, changed prefixes in **amber**, plus expanded per-path diffs tagging `[-]` removed, `[+]` added, and `[=]` unchanged paths via exact multiset matching).
+  - **Web UI (`ReportViewer.tsx`)**: Summarizes at prefix level *and* displays per-prefix entry deltas (e.g., `4 -> 0 (-4 entries)`), with multi-criteria filtering (`Change Type`, `Matched Rule`, `VRF`, search), prominent `IMPORTANT` row highlighting, and semantic color-coding throughout (removed in **red**, added in **green**, changed prefixes in **amber**, plus expandable per-path diffs tagging `[-]` removed, `[+]` added, and `[=]` unchanged paths via exact multiset matching).
+  - **HTML Email (`comparison_report.html`)**: Mirrors the prefix summary, `IMPORTANT` top section, and per-prefix entry deltas, embedding a **collapsed-by-default** pure-HTML `<details>` route-path diff table (`[-]` red removed, `[+]` green added, `[=]` muted unchanged count) under every diff entry (gracefully expanding in email clients that do not support `<details>`).
   - **19-Column Row-Expanded CSV**: Expands diffs to 1 row per changed/removed/added route entry—with the first 5 columns (`Appliance, Subnet/Mask, Next Hop, Interface, Metric`) matching raw EdgeConnect exports 1:1 and `VRF, Protocol` placed last.
 - **Verified Accounting on Reference Sample Dataset (`uec-abc-prd01`)**:
   - **Prefix granularity**: `1,775` before − `10` removed + `1` added = `1,766` after (net `−9`), plus `3` changed prefixes (`14` total prefix diffs; `7` flagged `IMPORTANT`).
@@ -143,7 +144,7 @@ flowchart LR
     In["SummaryInput<br/>(routes, include_supernet_suggestions)"] --> S1
     S1["Stage 1: FilterNormalizeStage<br/>Ignore 0.0.0.0/0 & ::/0<br/>Canonicalize & Deduplicate per VRF"] --> S2
     S2["Stage 2: PrefixCollapseStage<br/>Sorted Monotonic Stack<br/>Extract Broadest Prefixes & Covered Children"] --> S3
-    S3["Stage 3: SupernetSuggestionStage<br/>(Optional) Adjacent CIDR Aggregation"] --> S4
+    S3["Stage 3: SupernetSuggestionStage<br/>(Optional) Adjacent IPv4 CIDR Aggregation"] --> S4
     S4["Stage 4: SummaryFormatStage<br/>Split Summary vs Remaining<br/>Compute Compression Stats"] --> Out["RouteSummaryResponse + StageTrace[]"]
 ```
 

@@ -13,8 +13,8 @@ A full-stack web application designed to automate pre/post-change routing table 
 
 - **Frontend**: React 18 + Vite 6 + TypeScript + Tailwind CSS (served by Nginx in Docker Compose, proxying `/api`), featuring `IMPORTANT` route highlighting, color-coded route-entry diffs (red removed / green added / muted unchanged), multi-criteria filtering, and one-click row-expanded CSV export
 - **Backend**: Python 3.12 + FastAPI (100% `async` routes) + native SQLAlchemy 2.0 **`AsyncEngine` / `AsyncSession`** (`psycopg` async / `aiosqlite`) + APScheduler, managed with **`uv`**, enforcing strict **Async Route → Service → Repository** layering
-- **Database**: PostgreSQL 16 (relational workflow & rule tables + JSONB route snapshots and reports)
-- **Email Delivery**: Async SMTP (`aiosmtplib`) + Jinja2 HTML report templates + row-expanded RFC 4180 CSV attachment (`csv_exporter.py`), paired with **Mailpit** in Docker Compose so delivered emails can be inspected live at `http://localhost:8025`
+- **Database**: PostgreSQL 16 (relational workflow & rule tables + portable SQLAlchemy `JSON` columns for route snapshots and reports, also compatible with async SQLite in tests)
+- **Email Delivery**: Async SMTP (`aiosmtplib`) + Jinja2 HTML report templates (with collapsed-by-default pure-HTML `<details>` route-path diffs) + row-expanded RFC 4180 CSV attachment (`csv_exporter.py`), paired with **Mailpit** in Docker Compose so delivered emails can be inspected live at `http://localhost:8025`
 - **Concurrency Model**:
   - **Device Collection (I/O-bound)**: `ConcurrentDeviceCollector` uses bounded `asyncio.Semaphore` + per-device timeout + partial-failure isolation across all CIs in a Change Request, offloading blocking I/O and parsing to worker threads.
   - **Comparison & Summarization Pipelines (CPU-bound)**: Pure, picklable single-responsibility pipelines offloaded via `PipelineExecutor` (`ProcessPoolExecutor`) to utilize multiple CPU cores without blocking the FastAPI event loop.
@@ -68,7 +68,7 @@ xychart-beta
 ## Preparing Sample Data (`backend/sample_data/`)
 
 > **Why isn't sample CSV data committed to Git?**  
-> Real network routing exports often contain sensitive internal IP plans and topology details, so `backend/sample_data/*.csv` is excluded via `.gitignore`. Before running the EdgeConnect CSV demo or full backend integration tests, place your sample CSV files locally as described below.
+> Real network routing exports often contain sensitive internal IP plans and topology details, so `backend/sample_data/*.csv` is excluded via `.gitignore`. Place your own sample CSV files locally as described below, or run `cd backend && uv run python scripts/generate_synthetic_sample_data.py` to generate an equal-volume synthetic RFC 1918 dataset (`pytest` also falls back to this synthetic generator automatically when local CSVs are absent).
 
 ### 1. Target Directory & Expected Filenames
 
@@ -103,6 +103,7 @@ backend/
 | `Interface` | Optional | — | Outgoing interface name (e.g. `lan0`, `twan0`, `wan0`). Leave empty for SD-WAN fabric overlay routes. |
 | `Metric` | Optional | — | Numeric metric or EdgeConnect string: `<metric>`, `<metric> (AD:<ad>)`, or `"<metric> (AD:<ad>, PP:<pp>)"`. Lower `(AD, Metric, PP)` indicates higher route preference. |
 | `VRF` | Optional | `Segment` | Routing table / VRF isolation domain. Defaults to `default` when omitted. |
+| `Protocol` | Optional | — | Routing protocol source (e.g. `bgp`, `ospf`, `static`). Defaults strictly to `unknown` when omitted (never heuristically inferred). |
 
 #### Minimal Synthetic Example
 
@@ -169,10 +170,10 @@ Once running:
 cd backend
 uv sync
 uv run pytest -v
-uv run ruff check app tests
+uv run ruff check app tests scripts
 ```
 
-> **Note**: Tests that assert exact prefix counts against the reference EdgeConnect CSV datasets require the full `subnetsExample_beforeChange.csv` and `subnetsExample_afterChange.csv` files to be present in `backend/sample_data/`.
+> **Note**: When `subnetsExample_beforeChange.csv` and `subnetsExample_afterChange.csv` are not present in `backend/sample_data/` (or when `CI_SYNTHETIC_SAMPLE_DATA=1` is set), `backend/tests/conftest.py` automatically generates an equal-volume synthetic dataset via `backend/scripts/generate_synthetic_sample_data.py`, so all 35 tests pass out of the box.
 
 ### Frontend (`Vitest` + React Testing Library)
 ```bash

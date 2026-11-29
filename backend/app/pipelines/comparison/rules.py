@@ -32,6 +32,8 @@ class LargePrefixRule(ImportanceRule):
         self.max_prefix_len = max_prefix_len
 
     def evaluate(self, entry: RouteDiffEntry) -> RuleMatchResult | None:
+        # Per specification, only missing ("removed") or modified ("changed") broad prefixes
+        # are flagged; newly advertised prefixes remain in the normal diff section.
         if entry.change_type not in ("removed", "changed"):
             return None
         if entry.prefix_len <= self.max_prefix_len:
@@ -47,6 +49,9 @@ class PreSpecifiedRouteRule(ImportanceRule):
     """Flags exact matches against the user-configured list of critical prefixes."""
 
     def __init__(self, prefixes: list[str]) -> None:
+        # Pre-canonicalize into a hash set for O(1) exact-match lookups.
+        # Exact matching is intentional (no implicit child-subnet inheritance) so adding a
+        # broad critical prefix like 10.127.0.0/16 does not trigger noisy child-route alerts.
         canonical: set[str] = set()
         for raw in prefixes:
             cleaned = raw.strip()
@@ -56,6 +61,7 @@ class PreSpecifiedRouteRule(ImportanceRule):
         self._prefixes = canonical
 
     def evaluate(self, entry: RouteDiffEntry) -> RuleMatchResult | None:
+        # Strictly matches "missing or changed" per requirement Note (2).
         if entry.change_type not in ("removed", "changed"):
             return None
         if entry.prefix in self._prefixes:

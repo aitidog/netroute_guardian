@@ -12,11 +12,17 @@ from app.pipelines.comparison.rules import ImportanceRule
 
 
 def _group_routes(raw_routes: list[dict]) -> dict[tuple[str, str], list[RoutePath]]:
+    """Canonicalize prefixes and group multi-path entries by composite key ``(vrf, prefix)``.
+
+    Grouping by ``(vrf, prefix)`` isolates separate VRF routing tables while preserving all
+    ECMP / primary-backup path rows belonging to the same prefix.
+    """
     grouped: dict[tuple[str, str], list[RoutePath]] = defaultdict(list)
     for item in raw_routes:
         raw_prefix = str(item.get("prefix") or "").strip()
         if not raw_prefix:
             continue
+        # strict=False clears non-zero host bits so equivalent CIDRs align cleanly across snapshots.
         prefix = str(ipaddress.ip_network(raw_prefix, strict=False))
         vrf = str(item.get("vrf") or "default")
         grouped[(vrf, prefix)].append(
@@ -69,6 +75,8 @@ class DiffStage(PipelineStage[ComparisonContext]):
         return "Compute objective Removed, Added, and Changed prefixes with exact path diffs."
 
     def execute(self, ctx: ComparisonContext) -> dict:
+        # Level 1 (Prefix-level diff): O(N) set algebra partitions unique (vrf, prefix) keys
+        # into removed, added, and common prefixes.
         before_keys = set(ctx.before_map.keys())
         after_keys = set(ctx.after_map.keys())
 
@@ -107,6 +115,12 @@ class DiffStage(PipelineStage[ComparisonContext]):
                 )
             )
 
+        # Level 2 (Path-level diff inside common prefixes):
+        # Use count-aware multisets (`Counter`) instead of `set` because SD-WAN / ECMP exports
+        # frequently contain multiple identical rows (e.g. parallel overlay tunnels with the same
+        # blank Next Hop/Interface and metric). Counter subtraction detects multiplicity shifts
+        # (such as 4 -> 2 entries or 1x -> 2x duplicate backup paths) and guarantees exact entry
+        # conservation: before_raw - total_removed + total_added == after_raw.
         for vrf, prefix in common_keys:
             b_paths = ctx.before_map[(vrf, prefix)]
             a_paths = ctx.after_map[(vrf, prefix)]
@@ -121,10 +135,12 @@ class DiffStage(PipelineStage[ComparisonContext]):
             for p in b_paths + a_paths:
                 sig_to_path.setdefault(p.signature(), p)
 
+            # Multiset subtraction retains only positive count deltas on each side.
             rem_diff = b_counter - a_counter
             add_diff = a_counter - b_counter
             common_cnt = sum((b_counter & a_counter).values())
 
+            # Re-expand counts back into concrete RoutePath instances for row-level CSV / UI diffs.
             removed_list = [sig_to_path[sig] for sig, cnt in rem_diff.items() for _ in range(cnt)]
             added_list = [sig_to_path[sig] for sig, cnt in add_diff.items() for _ in range(cnt)]
             net = ipaddress.ip_network(prefix, strict=False)
@@ -181,6 +197,8 @@ class ImportanceClassifierStage(PipelineStage[ComparisonContext]):
         rule_hits: Counter[str] = Counter()
 
         for entry in ctx.diff_entries:
+            # Evaluate every rule without short-circuiting so prefixes matching multiple
+            # criteria (e.g. both mask <= /20 and pre-specified watchlist) surface all triggers.
             for rule in self._rules:
                 match = rule.evaluate(entry)
                 if match is not None:
@@ -245,7 +263,11 @@ class ReportAssemblyStage(PipelineStage[ComparisonContext]):
             parts.extend(entry.findings)
             entry.explanation = " ".join(parts) if parts else "Route state changed."
 
-        # Sort important entries by severity first, then prefix
+        # Deterministic presentation order for IMPORTANT entries:
+        # 1. Internal severity rank (CRITICAL -> HIGH -> ...)
+        # 2. Missing prefixes (`removed`) ahead of `changed` prefixes
+        # 3. Broader masks first (smaller prefix_len -> larger blast radius)
+        # 4. Canonical network address ascending for stable tie-breaking
         important_entries = sorted(
             [e for e in ctx.diff_entries if e.is_important],
             key=lambda e: (

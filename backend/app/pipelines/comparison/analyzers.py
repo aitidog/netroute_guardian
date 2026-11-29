@@ -72,6 +72,9 @@ class LpmFallbackAnalyzer(RouteAnalyzer):
         return "lpm_fallback_analyzer"
 
     def analyze(self, ctx: ComparisonContext) -> None:
+        # Index all non-default post-change prefixes grouped by VRF.
+        # Default routes (prefixlen == 0) are excluded so a /0 fallback never masks a missing
+        # internal supernet; only explicit non-default covering prefixes count as fallbacks.
         after_by_vrf: dict[str, list[tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, str]]] = (
             defaultdict(list)
         )
@@ -81,6 +84,8 @@ class LpmFallbackAnalyzer(RouteAnalyzer):
                 continue
             after_by_vrf[vrf].append((net, prefix))
 
+        # Sort candidates by mask length DESC (longest prefix first) so the first supernet
+        # covering a removed prefix is guaranteed to be its Longest-Prefix-Match (LPM) parent.
         for vrf in after_by_vrf:
             after_by_vrf[vrf].sort(key=lambda item: item[0].prefixlen, reverse=True)
 
@@ -97,6 +102,8 @@ class LpmFallbackAnalyzer(RouteAnalyzer):
                 )
                 continue
 
+            # Same-VRF LPM parent scan: because candidates are ordered longest-mask-first,
+            # breaking on the first strict supernet yields the most-specific fallback prefix.
             covering_parent_prefix: str | None = None
             for candidate_net, candidate_str in after_by_vrf.get(entry.vrf, []):
                 if (
@@ -162,6 +169,8 @@ class PathSelectionAnalyzer(RouteAnalyzer):
             if entry.change_type != "changed":
                 continue
 
+            # Compare the full tied set of lowest (AD, Metric, PP) paths before vs after so
+            # ECMP primary-tier additions/removals are detected alongside single-path shifts.
             lowest_before = _select_lowest_preference_tier(entry.before_paths)
             lowest_after = _select_lowest_preference_tier(entry.after_paths)
             entry.best_before_summary = _format_path_brief(lowest_before[0]) if lowest_before else "none"
@@ -173,7 +182,8 @@ class PathSelectionAnalyzer(RouteAnalyzer):
             entry.active_path_changed = lowest_tier_changed
             entry.backup_only_changed = not lowest_tier_changed
 
-            # Detect per-interface recorded next-hop changes.
+            # Pair removed vs added paths sharing the same outgoing interface to surface
+            # explicit gateway/next-hop drifts (e.g. twan0: 194.20.1.5 -> 194.20.1.1).
             rem_by_if: dict[str, list[str]] = defaultdict(list)
             add_by_if: dict[str, list[str]] = defaultdict(list)
             for p in entry.removed_paths:
@@ -252,6 +262,8 @@ class ImpactAssessmentAnalyzer(RouteAnalyzer):
         for entry in ctx.diff_entries:
             net = ipaddress.ip_network(entry.prefix, strict=False)
             entry.affected_ip_count = int(net.num_addresses)
+            # Exclude /0 default routes from aggregate IP scope so 0.0.0.0/0 (2^32 addresses)
+            # does not drown out the blast-radius count of specific internal subnets.
             if net.prefixlen > 0:
                 total_ips_non_default += entry.affected_ip_count
 

@@ -135,6 +135,14 @@ function pathSignature(path: RoutePath): string {
   ]);
 }
 
+/**
+ * Reconciles before/after route paths against exact multiset diff counts from the backend.
+ *
+ * Mirrors the backend `Counter` subtraction algorithm: each path signature in `removed_paths`
+ * / `added_paths` establishes a decrementing budget so that when identical ECMP/overlay rows
+ * partially change (e.g. 2 of 4 identical rows removed), exactly 2 rows render as removed
+ * (red) and the remaining 2 render as unchanged (muted).
+ */
 export function annotatePathDiffs(entry: RouteDiffEntry): {
   before: Array<{ path: RoutePath; status: 'removed' | 'unchanged' }>;
   after: Array<{ path: RoutePath; status: 'added' | 'unchanged' }>;

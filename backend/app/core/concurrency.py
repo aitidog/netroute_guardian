@@ -94,6 +94,8 @@ async def gather_with_concurrency(
     semaphore = asyncio.Semaphore(max(1, limit))
 
     async def _bounded(coro: Awaitable[T]) -> T:
+        # Acquire the concurrency slot BEFORE starting the per-device timeout so queued
+        # devices waiting for a semaphore permit are never timed out before I/O begins.
         async with semaphore:
             if timeout_seconds is not None:
                 return await asyncio.wait_for(coro, timeout=timeout_seconds)

@@ -31,7 +31,12 @@ class RoutePath:
         )
 
     def preference_key(self) -> tuple[int, int, int]:
-        """Lexicographic route selection priority: (AD, Metric, PeerPriority) ascending."""
+        """Lexicographic route selection priority: (AD, Metric, PeerPriority) ascending.
+
+        Lower values represent higher preference (matching Cisco / EdgeConnect conventions).
+        Sentinel fallbacks (999, 999_999_999, 999) ensure entries lacking an explicit AD,
+        metric, or peer priority sort strictly worse than entries with numeric values.
+        """
         return (
             self.admin_distance if self.admin_distance is not None else 999,
             self.metric if self.metric is not None else 999_999_999,

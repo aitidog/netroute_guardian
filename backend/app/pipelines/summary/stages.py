@@ -29,7 +29,11 @@ class FilterNormalizeStage(PipelineStage[SummaryContext]):
             raw_prefix = str(row.get("prefix") or "").strip()
             if not raw_prefix:
                 continue
+            # Canonicalize host bits (e.g. 10.1.0.1/16 -> 10.1.0.0/16) so equivalent
+            # subnets hash identically during per-VRF deduplication.
             net = ipaddress.ip_network(raw_prefix, strict=False)
+            # Exclude default routes (0.0.0.0/0, ::/0): a /0 prefix covers the entire
+            # address family and would otherwise swallow every route in Stage 2.
             if net.prefixlen == 0:
                 ignored_defaults += 1
                 continue
@@ -70,22 +74,39 @@ class PrefixCollapseStage(PipelineStage[SummaryContext]):
 
             collapsed_nodes: list[CollapsedRouteNode] = []
             for version in sorted(by_version.keys()):
+                # Algorithm: O(N log N) Sorted Monotonic Stack for existing-prefix coverage collapse.
+                #
+                # Mathematical invariants:
+                # 1. Parent-before-child ordering: if supernet A covers subnet B, then
+                #    network_address(A) <= network_address(B) and prefixlen(A) < prefixlen(B).
+                #    Sorting by (network_address ASC, prefixlen ASC) guarantees A is visited first.
+                # 2. Contiguous subtree interval: CIDR prefixes form a laminar family (two prefixes
+                #    are either disjoint or one strictly contains the other, never partially
+                #    overlapping). Every prefix visited between A and B lies inside A, so A remains
+                #    at stack[0] for its entire subtree—automatically attaching multi-level nested
+                #    subnets (e.g. /13 -> /16 -> /22) to the broadest existing table prefix.
+                # 3. Linear stack scan: each prefix is pushed once and popped at most once -> O(N)
+                #    after Timsort, without fabricating any supernet absent from the live table.
                 ordered = sorted(
                     by_version[version],
                     key=lambda n: (int(n.network_address), n.prefixlen),
                 )
-                # Monotonic stack of active covering (network, top_level_node) pairs.
+                # Stack holds active enclosing (network, broadest_top_level_node) pairs.
                 stack: list[tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, CollapsedRouteNode]] = []
                 for net in ordered:
+                    # Pop prefixes whose address range has ended before `net`.
                     while stack and not net.subnet_of(stack[-1][0]):
                         stack.pop()
 
                     if stack:
+                        # `net` is covered by the active subtree; fold it under the broadest
+                        # existing ancestor at the bottom of the stack (`stack[0]`).
                         top_node = stack[0][1]
                         top_node.covered_routes.append(str(net))
                         total_covered += 1
                         stack.append((net, top_node))
                     else:
+                        # No existing supernet in this VRF covers `net`; retain as top-level route.
                         node = CollapsedRouteNode(
                             vrf=vrf,
                             prefix=str(net),
@@ -119,6 +140,10 @@ class SupernetSuggestionStage(PipelineStage[SummaryContext]):
             ctx.supernet_suggestions = None
             return {"enabled": False}
 
+        # Unlike Stage 2 (which strictly folds subnets under already-installed supernets),
+        # this opt-in stage checks whether retained sibling prefixes form strictly contiguous
+        # CIDR blocks (zero address gaps) that could be manually aggregated into a new supernet.
+        # Kept separate and off by default so core output never fabricates non-existent routes.
         suggestions: list[dict] = []
         for vrf, nodes in sorted(ctx.collapsed_by_vrf.items()):
             nets_v4 = [
@@ -127,6 +152,7 @@ class SupernetSuggestionStage(PipelineStage[SummaryContext]):
             aggregated = list(ipaddress.collapse_addresses(nets_v4))
             existing_set = {str(n) for n in nets_v4}
             for agg in aggregated:
+                # Only surface newly synthesized supernets (those absent from Stage 2 output).
                 if str(agg) not in existing_set:
                     members = [str(n) for n in nets_v4 if n.subnet_of(agg)]
                     suggestions.append(

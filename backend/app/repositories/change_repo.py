@@ -119,7 +119,13 @@ class ChangeRequestRepository:
         await self._db.commit()
 
     async def claim_due_pre_capture_ids(self, cutoff_utc: datetime) -> list[int]:
-        """Atomically claim due T-1h Change Requests using FOR UPDATE SKIP LOCKED on PostgreSQL."""
+        """Atomically claim due T-1h Change Requests using FOR UPDATE SKIP LOCKED on PostgreSQL.
+
+        Claiming locks eligible ``synced`` rows, transitions them to ``pre_capturing``, and
+        commits inside one short transaction—preventing duplicate device captures when
+        multiple backend replicas run APScheduler concurrently. On SQLite (unit tests),
+        row-level locking is omitted because writes are already serialized.
+        """
         stmt = (
             select(ChangeRequest)
             .where(

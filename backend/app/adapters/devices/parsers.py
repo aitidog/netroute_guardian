@@ -10,7 +10,9 @@ from typing import Any
 
 from app.adapters.devices.base import NormalizedRoute
 
-# EdgeConnect Metric field pattern, e.g. "50 (AD:15, PP:7)" or "52 (AD:251)" or "40"
+# EdgeConnect Metric field pattern, e.g. "50 (AD:15, PP:7)" or "52 (AD:251)" or "40".
+# Positive lookaheads inside the parenthetical group allow AD and PP to appear optionally
+# and in any order without requiring separate regexes.
 _EC_METRIC_RE = re.compile(
     r"^\s*(?P<metric>\d+)"
     r"(?:\s*\((?=.*AD:(?P<ad>\d+))?(?=.*PP:(?P<pp>\d+))?[^)]*\))?\s*$"
@@ -195,7 +197,11 @@ def parse_edgeconnect_orchestrator_json(
 
 
 def parse_cisco_nxos_cli(cli_text: str, hostname: str = "") -> list[NormalizedRoute]:
-    """Parse Cisco Nexus NX-OS ``show ip route vrf all`` CLI output."""
+    """Parse Cisco Nexus NX-OS ``show ip route vrf all`` CLI output.
+
+    Uses a lightweight 3-state line scanner (VRF header -> prefix header -> ``*via`` paths)
+    because NX-OS prints each prefix once followed by one or more indented next-hop lines.
+    """
     routes: list[NormalizedRoute] = []
     current_vrf = "default"
     current_prefix: str | None = None
@@ -233,6 +239,8 @@ def parse_cisco_nxos_cli(cli_text: str, hostname: str = "") -> list[NormalizedRo
                 protocol = "static"
             else:
                 protocol = proto_raw
+            # NX-OS formats discard routes as "*via Null0, [AD/Metric], ..."; normalize
+            # Null0 into `interface` so next_hop stays strictly an IP address.
             if nexthop.lower().startswith("null"):
                 interface = interface or nexthop
                 nexthop = ""
@@ -254,7 +262,12 @@ def parse_cisco_nxos_cli(cli_text: str, hostname: str = "") -> list[NormalizedRo
 
 
 def parse_cisco_nxapi_json(payload: dict[str, Any], hostname: str = "") -> list[NormalizedRoute]:
-    """Parse Cisco Nexus NX-API ``show ip route vrf all | json`` structured output."""
+    """Parse Cisco Nexus NX-API ``show ip route vrf all | json`` structured output.
+
+    NX-API converts XML tables into JSON such that a ``ROW_*`` node is emitted as a single
+    ``dict`` when there is 1 element and a ``list[dict]`` when there are multiple; each
+    level therefore normalizes single dicts into 1-element lists before iterating.
+    """
     routes: list[NormalizedRoute] = []
     table_vrf = payload.get("TABLE_vrf", {}).get("ROW_vrf", [])
     if isinstance(table_vrf, dict):
@@ -362,6 +375,8 @@ def parse_cisco_ios_cli(cli_text: str, hostname: str = "") -> list[NormalizedRou
             )
             continue
 
+        # Indented ECMP continuation line (omits protocol code & prefix) inherits the
+        # immediately preceding route's prefix and protocol within the active VRF.
         cont_match = _IOS_CONT_VIA_RE.match(line)
         if cont_match and last_prefix:
             ad = int(cont_match.group("ad"))
@@ -403,7 +418,14 @@ def parse_plain_cidr_lines(raw_text: str, label: str = "") -> list[NormalizedRou
 
 
 def auto_parse_routing_text(raw_text: str, label: str = "") -> list[NormalizedRoute]:
-    """Auto-detect and parse EdgeConnect CSV, Cisco NX-OS, Cisco IOS, or plain CIDR text."""
+    """Auto-detect and parse EdgeConnect CSV, Cisco NX-OS, Cisco IOS, or plain CIDR text.
+
+    Detection runs from most-structured to least-structured format:
+    1. CSV header (`Subnet/Mask` or `Prefix` + comma) -> EdgeConnect CSV
+    2. NX-OS markers (`ubest/mbest:` or `IP Route Table for VRF`) -> Cisco NX-OS CLI
+    3. IOS route-code + `[AD/Metric]` pattern -> Cisco IOS/IOS-XE CLI
+    4. Fallback -> newline/comma-separated plain CIDR list
+    """
     stripped = raw_text.lstrip("\ufeff").strip()
     if not stripped:
         return []

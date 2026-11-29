@@ -73,6 +73,15 @@ def test_email_html_rendering_contains_important_and_normal_sections(test_settin
     assert "10.156.43.128/25" in html
     assert "Emphasized Important Routing Differences" in html
     assert "<th>Severity</th>" not in html
+    # Route path diffs render inside pure-HTML <details> blocks collapsed by default (no open attribute)
+    assert '<details class="path-diff">' in html
+    assert "<details open" not in html
+    assert '<details class="path-diff" open' not in html
+    assert "Inspect route path diff" in html
+    assert '<tr class="path-removed">' in html
+    assert '<tr class="path-added">' in html
+    assert "50 (AD:15)" in html
+    assert "100 (AD:15)" in html
 
 
 @pytest.mark.asyncio
